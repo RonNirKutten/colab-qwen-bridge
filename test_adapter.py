@@ -486,6 +486,99 @@ class Startup(unittest.TestCase):
             self.assertTrue(flags & os.O_NONBLOCK)
 
 
+def cycle_history(width=6, repeats=3):
+    messages = [dict(role="user", content="synthetic")]
+    for r in range(repeats):
+        calls = []
+        for i in range(width):
+            args = dict(step=i, flag=True)
+            calls.append(dict(id=f"c{r}_{i}", type="function", function=dict(
+                name="lookup", arguments=json.dumps(args, sort_keys=bool(r % 2)))))
+        messages.append(dict(role="assistant", tool_calls=calls))
+        for i, call in enumerate(reversed(calls)):
+            messages.append(dict(role="tool", tool_call_id=call["id"], content=f"private-{i}"))
+    return messages
+
+
+def batch_history(batches):
+    messages = [dict(role="user", content="synthetic")]
+    for batch in batches:
+        calls = []
+        messages.append(dict(role="assistant", tool_calls=calls))
+        for step in batch:
+            key = f"call_{len(messages)}"
+            calls.append(dict(id=key, type="function", function=dict(
+                name="lookup", arguments=json.dumps(dict(step=step)))))
+            messages.append(dict(role="tool", tool_call_id=key, content=str(step)))
+    return messages
+
+
+class ToolCycles(unittest.TestCase):
+    def detected(self, messages):
+        self.assertIsNone(a.validate(dict(model=a.QWEN4, messages=messages)))
+        return a.repeated_tool_cycle(messages)
+
+    def test_threshold_and_range(self):
+        for width in range(1, 14):
+            with self.subTest(width=width):
+                self.assertEqual(self.detected(cycle_history(width)), width <= 12)
+        self.assertTrue(self.detected(cycle_history(6, 21)))
+        self.assertFalse(self.detected(cycle_history(6, 2)))
+        self.assertFalse(self.detected(cycle_history(6, 0)))
+
+    def test_changed_batch_boundaries(self):
+        self.assertFalse(self.detected(batch_history(["AB", "A", "B", "AB"])))
+
+    def test_text_interrupts_cycle(self):
+        for index in (-2, None):
+            messages = batch_history(["A"] * 3)
+            messages.insert(len(messages) if index is None else index,
+                            dict(role="assistant", content="Finished"))
+            self.assertFalse(self.detected(messages))
+
+    def test_parallel_calls_are_one_batch(self):
+        self.assertFalse(self.detected(batch_history(["AAA"])))
+
+    def test_two_three_call_batches_per_cycle(self):
+        for repeats in (2, 3):
+            messages = batch_history(["ABC", "DEF"] * repeats)
+            self.assertEqual(self.detected(messages), repeats == 3)
+
+    def test_grouped_call_limit(self):
+        for width in range(1, 14):
+            with self.subTest(width=width):
+                batches = [[i] for i in range(width)]
+                self.assertEqual(self.detected(batch_history(batches * 3)), width <= 12)
+        self.assertFalse(self.detected(batch_history(["ABCDEF", "GHIJKLM"] * 3)))
+
+    def test_user_resets_batches(self):
+        messages = batch_history(["ABC", "DEF"] * 3)
+        messages.insert(-8, dict(role="user", content="again"))
+        self.assertFalse(self.detected(messages))
+
+    def test_changes_break_cycle(self):
+        for change in ("result", "args", "name", "order", "results_order", "pair", "turn"):
+            with self.subTest(change=change):
+                messages = cycle_history()
+                calls = messages[-7]["tool_calls"]
+                if change == "result":
+                    messages[-1]["content"] += " "
+                elif change == "args":
+                    calls[0]["function"]["arguments"] = '{"step":0,"flag":1}'
+                elif change == "name":
+                    calls[0]["function"]["name"] = "other"
+                elif change == "order":
+                    calls.reverse()
+                elif change == "results_order":
+                    messages[-1], messages[-2] = messages[-2], messages[-1]
+                elif change == "pair":
+                    messages[-1]["tool_call_id"], messages[-2]["tool_call_id"] = (
+                        messages[-2]["tool_call_id"], messages[-1]["tool_call_id"])
+                else:
+                    messages.insert(-7, dict(role="user", content="again"))
+                self.assertFalse(self.detected(messages))
+
+
 class HTTP(unittest.TestCase):
     def setUp(self):
         with patch("adapter.HTTPServer") as factory, patch("adapter.load_token", return_value=b"dummy"):
@@ -822,6 +915,44 @@ class HTTP(unittest.TestCase):
         self.assertTrue(kwargs["add_generation_prompt"])
         self.assertEqual(args[0][0]["role"], "system")
         self.assertIn("lookup", args[0][0]["content"])
+
+    def test_cycle_local_stop(self):
+        data = dict(self.request, model=a.QWEN4, messages=cycle_history())
+        owner = self.server.owner
+        owner.kernel = Mock()
+        with patch.object(owner, "cleanup") as cleanup, patch.object(owner, "allocate") as allocate:
+            status, result = self.send(data)
+            cleanup.assert_called_once()
+            self.assertEqual(status, 200)
+            choice = result["choices"][0]
+            self.assertEqual(choice["finish_reason"], "stop")
+            self.assertEqual(choice["message"]["role"], "assistant")
+            self.assertNotIn("tool_calls", choice["message"])
+            self.assertIn("cycle", choice["message"]["content"])
+            self.assertNotIn("private-", str(result))
+            owner.kernel = None
+            status, chunks = self.send(dict(data, stream=True, tool_choice="none",
+                                            stream_options=dict(include_usage=True)))
+            self.assertEqual(status, 200)
+            self.assertEqual(chunks[0]["choices"][0]["delta"], choice["message"])
+            self.assertEqual(chunks[1]["choices"][0]["finish_reason"], "stop")
+            self.assertEqual(chunks[2]["usage"]["total_tokens"], 0)
+            allocate.assert_not_called()
+        self.complete.assert_not_called()
+
+    def test_cycle_forced_tool(self):
+        for mode in ("required", dict(type="function", function=dict(name="lookup"))):
+            with patch.object(self.server.owner, "cleanup") as cleanup:
+                status, result = self.send(dict(self.request, model=a.QWEN4,
+                    messages=cycle_history(), tool_choice=mode, stream=True))
+                self.assertEqual(status, 400)
+                self.assertIn("cycle", result["error"]["message"])
+                cleanup.assert_called_once()
+        self.complete.assert_not_called()
+
+    def test_cycle_4b_unaffected(self):
+        self.assertEqual(self.send(dict(self.request, messages=cycle_history()))[0], 200)
+        self.complete.assert_called_once()
 
     def test_stream_text(self):
         status, chunks = self.send(dict(body, stream=True))

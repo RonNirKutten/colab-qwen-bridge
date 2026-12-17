@@ -1,7 +1,7 @@
 import fcntl
 import tempfile
 from pathlib import Path
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import base64
 import hmac
 import json
@@ -510,6 +510,45 @@ def validate(data):
         return "Invalid temperature"
 
 
+CYCLE_STOP = ("I stopped a repeated tool-call cycle because the same calls returned "
+              "identical results at least three times. Please review the previous "
+              "actions and retry with a narrower task.")
+
+
+def repeated_tool_cycle(messages):
+    """Compare three consecutive groups of complete batches in validated history."""
+    max_calls = 12
+    results = {}
+    batches = []
+    total = 0
+    for message in reversed(messages):
+        if message["role"] == "tool":
+            if len(results) == max_calls:
+                break
+            results[message["tool_call_id"]] = (len(results), message["content"])
+            continue
+        calls = message.get("tool_calls")
+        if message["role"] != "assistant" or not calls:
+            break
+        total += len(calls)
+        if total > 3 * max_calls:
+            break
+        batch = []
+        for call in calls:
+            fn = call["function"]
+            args = json.dumps(fn["arguments"], sort_keys=True, separators=(",", ":"))
+            # Match by ID within a batch, then compare result order and content across batches.
+            batch.append((fn["name"], args, results[call["id"]]))
+        batches.append(batch)
+        results.clear()
+        if total == 3 * max_calls:
+            break
+
+    # Equal groups have equal call counts, so the 36-call bound limits each to 12.
+    return any(batches[:n] == batches[n:2*n] == batches[2*n:3*n]
+               for n in range(1, len(batches) // 3 + 1))
+
+
 def prepare_tools(data):
     mode = data.get("tool_choice", "auto")
     if mode == "none":
@@ -674,8 +713,17 @@ class Handler(BaseHTTPRequestHandler):
         if problem:
             return self.error(400, problem)
         try:
-            prepare_tools(data)
-            with self.server.owner.session(data) as result:
+            owner = self.server.owner
+            if data["model"] == QWEN4 and repeated_tool_cycle(data["messages"]):
+                with owner.lock:
+                    owner.cleanup()
+                if data.get("tool_choice", "auto") not in ("auto", "none"):
+                    return self.error(400, "tool_choice requires another tool call. " + CYCLE_STOP)
+                session = nullcontext((CYCLE_STOP, "stop", (0, 0)))
+            else:
+                prepare_tools(data)
+                session = owner.session(data)
+            with session as result:
                 answer, reason, *counts = result
                 message, reason = assistant(data, answer, reason)
                 usage = None

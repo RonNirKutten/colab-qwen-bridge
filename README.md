@@ -82,6 +82,18 @@ model:
 
 Launch `hermes` from that second shell. To use the smaller model, change `default` to `Qwen/Qwen3.5-4B` and restart Hermes. Disable extra reasoning parameters for the smaller model. Keep requested output at or below 4096 tokens. Allow several minutes for cold starts.
 
+### Repeated tool calls in Qwen4
+
+The adapter stops a Qwen4 turn when it detects a sequence of 1–12 tool calls
+completed three times in a row in the current user turn, with identical arguments
+and results in the same order. Each repeat must group the calls into the same
+assistant responses. Three identical calls in one response count as one batch.
+A text-only assistant reply or a new user turn resets detection.
+
+The guard does not catch every kind of loop. All
+three loops have already run, including any side effects. This safeguard does
+not replace approvals for sensitive actions.
+
 ## Costs and cleanup
 
 - The adapter requests a standard L4. Compute units can accrue during downloads, generation and idle time. Check Colab’s current rate and monitor active sessions.
