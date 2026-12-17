@@ -1,6 +1,7 @@
 from io import BytesIO
 import json
 import os
+import signal
 import stat
 import threading
 import unittest
@@ -59,6 +60,54 @@ class Lifecycle(unittest.TestCase):
                 return result
         finally:
             owner.close()
+
+    def test_jupyter_deadline(self):
+        self.assertEqual(a.JUPYTER_TIMEOUT, 540)
+        previous = signal.getsignal(signal.SIGALRM)
+        for lazy in (False, True):
+            with self.subTest(lazy=lazy):
+                self.stop.clear()
+                self.request.reset_mock()
+                self.request.side_effect = [reply(pending), reply(ready), reply()]
+                events = []
+
+                def stall():
+                    try:
+                        threading.Event().wait(.5)
+                    finally:
+                        events.append("unwind")
+                    return self.execute.return_value
+
+                self.execute.side_effect = lambda *args, **kw: (
+                    (item for _ in [0] for item in stall()) if lazy else stall())
+                self.runtime.return_value.stop.side_effect = lambda: events.append(
+                    signal.getitimer(signal.ITIMER_REAL))
+                with patch.object(a, "JUPYTER_TIMEOUT", .03), self.assertRaises(TimeoutError):
+                    self.invoke()
+                self.assertEqual(events, ["unwind", (0, 0)])
+                self.assertIs(signal.getsignal(signal.SIGALRM), previous)
+                self.deleted()
+
+    def test_alarm_conflicts(self):
+        with patch.object(signal, "getitimer", return_value=(10, 2)), \
+                patch.object(signal, "setitimer") as arm, self.assertRaises(TimeoutError):
+            a.generate(self.runtime.return_value, body)
+        arm.assert_not_called()
+        for check in ("pthread_sigmask", "sigpending"):
+            with patch.object(signal, check, return_value={signal.SIGALRM}), \
+                    self.assertRaises(TimeoutError):
+                a.generate(self.runtime.return_value, body)
+        self.execute.assert_not_called()
+
+    def test_alarm_handler_restored(self):
+        handler = Mock()
+        previous = signal.signal(signal.SIGALRM, handler)
+        try:
+            self.assertEqual(self.invoke(), ("ok", "stop"))
+            self.assertIs(signal.getsignal(signal.SIGALRM), handler)
+            self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0, 0))
+        finally:
+            signal.signal(signal.SIGALRM, previous)
 
     def test_reuse_and_expiry(self):
         owner = self.owner()
@@ -915,6 +964,52 @@ class HTTP(unittest.TestCase):
         self.assertTrue(kwargs["add_generation_prompt"])
         self.assertEqual(args[0][0]["role"], "system")
         self.assertIn("lookup", args[0][0]["content"])
+
+    def test_polling(self):
+        messages = batch_history(["A"] * 8)
+        for n, result in enumerate(messages[2::2]):
+            result["content"] = f"sensitive-{n}"
+        data = dict(self.request, model=a.QWEN4, messages=messages)
+        status, result = self.send(data)
+        self.assertEqual(status, 200)
+        self.complete.assert_not_called()
+        self.assertNotIn("sensitive", str(result))
+        for history in (messages[:-2], messages[:7] + [dict(role="assistant", content="ok")] + messages[7:],
+                        batch_history(["A"]*2 + ["AB"] + ["A"]*2)):
+            self.assertEqual(self.send(dict(data, messages=history))[0], 200)
+            self.complete.assert_called_once()
+            self.complete.reset_mock()
+
+    def test_turn_budget(self):
+        for batches in (list("abcdefghijkl"), ["abcdefghijk", "lm"]):
+            messages = batch_history(batches)
+            messages.insert(2 + len(batches[0]), dict(role="assistant", content="ok"))
+            data = dict(self.request, model=a.QWEN4, messages=messages)
+            status, result = self.send(data)
+            self.assertEqual(status, 200)
+            self.assertIn("12", result["choices"][0]["message"]["content"])
+            self.assertEqual(self.send(dict(data, tool_choice="required"))[0], 400)
+            self.assertEqual(self.send(dict(data, messages=messages[:-1]))[0], 400)
+            self.complete.assert_not_called()
+            messages.append(dict(role="user", content="again"))
+            self.assertEqual(self.send(data)[0], 200)
+            self.complete.assert_called_once()
+            self.complete.reset_mock()
+        self.send(dict(data, messages=batch_history(["abcdefghijk"])))
+        self.complete.assert_called_once()
+
+    def test_output_limits(self):
+        for field in ("max_tokens", "max_completion_tokens"):
+            for limit in (1, 4096, 10000, True, 0, -1, 1.5, "5000", None):
+                data = dict(body, model=a.QWEN4, **{field: limit})
+                valid = type(limit) is int and limit > 0
+                self.assertEqual(self.send(data)[0], 200 if valid else 400)
+                if valid:
+                    self.assertEqual(self.complete.call_args.args[0][field], min(limit, 4096))
+                self.assertEqual(self.send(dict(data, model=a.MODEL))[0],
+                                 200 if valid and limit <= 4096 else 400)
+        self.assertEqual(self.send(dict(body, model=a.QWEN4, max_tokens=5000,
+                                        max_completion_tokens=1))[0], 400)
 
     def test_cycle_local_stop(self):
         data = dict(self.request, model=a.QWEN4, messages=cycle_history())

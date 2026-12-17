@@ -79,12 +79,51 @@ class ContextError(Exception):
     pass
 
 
+JUPYTER_TIMEOUT = 540
+
+
+class _JupyterExpired(BaseException):
+    """Unwind through ordinary client exception handlers."""
+
+
+@contextmanager
+def _jupyter_timeout():
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    alarm, timer = signal.SIGALRM, signal.ITIMER_REAL
+    previous = signal.getsignal(alarm)
+    # Leave existing timers (including nested deadlines) and signal masks alone.
+    if (previous is None or any(signal.getitimer(timer))
+            or alarm in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+            or alarm in signal.sigpending()):
+        raise TimeoutError
+
+    def expire(*_):
+        raise _JupyterExpired
+
+    try:
+        signal.signal(alarm, expire)
+        try:
+            signal.setitimer(timer, JUPYTER_TIMEOUT)
+            yield
+        finally:
+            try:
+                signal.setitimer(timer, 0)
+            finally:
+                signal.signal(alarm, previous)
+    except _JupyterExpired:
+        raise TimeoutError from None
+
+
 def generate(runtime, data):
     payload = base64.b64encode(json.dumps(data).encode()).decode()
     cell = (Path(__file__).with_name("qwen4_cell.py").read_text()
             if data.get("model") == QWEN4 else CELL)
     code = cell.replace("MODEL_ID", MODEL).replace("PAYLOAD", payload)
-    outputs = list(runtime.execute_code(code, timeout=600))
+    with _jupyter_timeout():
+        outputs = list(runtime.execute_code(code, timeout=600))
     if any(o["output_type"] == "error" for o in outputs):
         raise RuntimeError
     stdout = "".join(o["text"] for o in outputs if o.get("name") == "stdout")
@@ -501,10 +540,14 @@ def validate(data):
             return "Expected text content"
     if pending:
         return "Missing tool result"
-    limit = data.get("max_tokens", data.get("max_completion_tokens", 256))
-    if (type(limit) is not int or not 1 <= limit <= 4096
+    field = "max_tokens" if "max_tokens" in data else "max_completion_tokens"
+    limit = data.get(field, 256)
+    if (type(limit) is not int or limit < 1
+            or limit > 4096 and data["model"] != QWEN4
             or "max_tokens" in data and "max_completion_tokens" in data):
         return "Invalid token limit"
+    if limit > 4096:
+        data[field] = 4096
     temp = data.get("temperature", 0)
     if type(temp) not in (int, float) or not 0 <= temp <= 2:
         return "Invalid temperature"
@@ -515,7 +558,33 @@ CYCLE_STOP = ("I stopped a repeated tool-call cycle because the same calls retur
               "actions and retry with a narrower task.")
 
 
+POLLING_STOP = ("I stopped because the same tool was called eight times in a row "
+                "with identical arguments. Please review the results before retrying.")
+BUDGET_STOP = ("I stopped because this turn reached the limit of 12 completed tool "
+               "calls. Please review the results and send a new message to continue.")
+
+
+def qwen4_stop_message(messages):
+    stop = cycle_stop_message(messages)
+    if stop:
+        return stop
+
+    # Validated history contains exactly one result per completed call.
+    completed = 0
+    for message in reversed(messages):
+        if message["role"] == "user":
+            break
+        if message["role"] == "tool":
+            completed += 1
+            if completed >= 12:
+                return BUDGET_STOP
+
+
 def repeated_tool_cycle(messages):
+    return cycle_stop_message(messages) is not None
+
+
+def cycle_stop_message(messages):
     """Compare three consecutive groups of complete batches in validated history."""
     max_calls = 12
     results = {}
@@ -545,8 +614,12 @@ def repeated_tool_cycle(messages):
             break
 
     # Equal groups have equal call counts, so the 36-call bound limits each to 12.
-    return any(batches[:n] == batches[n:2*n] == batches[2*n:3*n]
-               for n in range(1, len(batches) // 3 + 1))
+    if any(batches[:n] == batches[n:2*n] == batches[2*n:3*n]
+               for n in range(1, len(batches) // 3 + 1)):
+        return CYCLE_STOP
+    if len(batches) >= 8 and all(len(batch) == 1 and batch[0][:2] == batches[0][0][:2]
+                                 for batch in batches[:8]):
+        return POLLING_STOP
 
 
 def prepare_tools(data):
@@ -714,12 +787,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(400, problem)
         try:
             owner = self.server.owner
-            if data["model"] == QWEN4 and repeated_tool_cycle(data["messages"]):
+            stop = qwen4_stop_message(data["messages"]) if data["model"] == QWEN4 else None
+            if stop:
                 with owner.lock:
                     owner.cleanup()
                 if data.get("tool_choice", "auto") not in ("auto", "none"):
-                    return self.error(400, "tool_choice requires another tool call. " + CYCLE_STOP)
-                session = nullcontext((CYCLE_STOP, "stop", (0, 0)))
+                    return self.error(400, "tool_choice requires another tool call. " + stop)
+                session = nullcontext((stop, "stop", (0, 0)))
             else:
                 prepare_tools(data)
                 session = owner.session(data)

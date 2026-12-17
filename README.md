@@ -80,7 +80,9 @@ model:
   context_length: 64000
 ```
 
-Launch `hermes` from that second shell. To use the smaller model, change `default` to `Qwen/Qwen3.5-4B` and restart Hermes. Disable extra reasoning parameters for the smaller model. Keep requested output at or below 4096 tokens. Allow several minutes for cold starts.
+Launch `hermes` from that second shell. To use the smaller model, change `default` to `Qwen/Qwen3.5-4B` and restart Hermes. Disable extra reasoning parameters for the smaller model. Allow several minutes for cold starts.
+
+Specify either `max_tokens` or `max_completion_tokens` as a positive integer (default 256). Qwen4 caps larger requests at 4,096 output tokens before checking context size. The smaller model rejects requests above 4,096. Both reject invalid values or specifying both fields.
 
 ### Repeated tool calls in Qwen4
 
@@ -90,11 +92,28 @@ and results in the same order. Each repeat must group the calls into the same
 assistant responses. Three identical calls in one response count as one batch.
 A text-only assistant reply or a new user turn resets detection.
 
-The guard does not catch every kind of loop. All
-three loops have already run, including any side effects. This safeguard does
-not replace approvals for sensitive actions.
+Qwen4 also stops after eight consecutive single-call responses with the same
+function and arguments, even when results change. A parallel batch or text-only
+reply breaks this streak.
+
+After 12 completed calls since the latest user message, Qwen4 stops even if
+every call was different. Text-only replies do not reset this count. A new
+user message resets all three guards. Counts come from the supplied history.
+A parallel batch can take the total above 12 before the next request.
+
+These checks run after tools have executed and cannot undo side effects.
+Keep approvals for sensitive actions. On a stop the adapter cleans up the runtime
+and returns a fixed local explanation with zero token usage. A forced tool
+choice instead gets HTTP 400. Unconfirmed cleanup still returns HTTP 503.
 
 ## Costs and cleanup
+
+The synchronous server uses a shared 540-second main-thread deadline for Jupyter
+startup and code execution, including collecting outputs. Runtime allocation and
+cleanup are separate, so a request can take longer. An existing timer, blocked
+or pending alarm, or unavailable Python signal handler prevents execution.
+A timeout returns HTTP 504 if cleanup succeeds. Python signal delivery can be
+delayed by native code. Calls from worker threads lack this alarm.
 
 - The adapter requests a standard L4. Compute units can accrue during downloads, generation and idle time. Check Colab’s current rate and monitor active sessions.
 - After a successful request finishes, the adapter schedules deletion after **180 idle seconds**. Another request can reuse the runtime and reset the timer. Switching away in Hermes sends no shutdown signal. A request for the other supported model causes cleanup before a fresh allocation.
@@ -119,6 +138,10 @@ After an uncertain DELETE, the adapter won't send a second DELETE. If a delete o
 The Qwen4 cell verifies each archive against its pinned SHA-256 before extracting it with Python's tar data filter into a fresh private directory. It selects one server from the binary archive and builds the library search path from extracted members only. Neither the notebook working tree nor inherited loader variables supply search paths. The system loader, standard libraries, GPU driver, Python environment, download tools and kernel still have to be trusted. A compromised kernel can tamper with files after verification. Archive hashes do not authenticate the model weights or make third-party code safe. Use a fresh runtime with Python 3.12 or a compatible tar data filter. Temporary extraction directories remain on the remote VM until removed or the VM is released.
 
 ## What has been tested
+
+The new tool guards, output cap and Jupyter deadline were tested offline with
+synthetic histories and mocked runtimes. The GPU results below are from earlier
+runs and do not verify these changes.
 
 - `Qwen4-35B-A3B` downloads three Q4_K_M GGUF shards from ggml-org on Hugging Face and SHA-256-checked llama.cpp b13385 and CUDA archives from GitHub. It runs llama-server on remote loopback with one slot. **64,000 tokens were allocated. The reported GPU test reached 10,878 tokens.** Full-window generation remains unverified.
 - `Qwen/Qwen3.5-4B` downloads Hugging Face weights and uses FP16 PyTorch, Transformers and chunked prefill. Its 64,000-token cap also depends on model configuration and available memory.
